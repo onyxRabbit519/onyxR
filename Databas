@@ -1,0 +1,141 @@
+type Constructor<T = any> = new (...args: any[]) => T;
+type Token<T = any> = Constructor<T> | string | symbol;
+
+const METADATA_KEY = Symbol("di:inject");
+const SINGLETON_KEY = Symbol("di:singleton");
+
+enum Lifecycle { Singleton, Transient, Scoped }
+
+interface Registration {
+  token: Token;
+  factory: (container: Container) => any;
+  lifecycle: Lifecycle;
+  instance?: any;
+}
+
+const globalMetadata = new Map<Token, Token[]>();
+
+function Injectable(lifecycle = Lifecycle.Singleton) {
+  return function <T>(ctor: Constructor<T>) {
+    Reflect.defineMetadata?.(SINGLETON_KEY, lifecycle, ctor);
+    return ctor;
+  };
+}
+
+function Inject(token: Token) {
+  return function (target: any, _key: string | symbol | undefined, index: number) {
+    const existing: Token[] = Reflect.getMetadata?.(METADATA_KEY, target) ?? [];
+    existing[index] = token;
+    Reflect.defineMetadata?.(METADATA_KEY, existing, target);
+  };
+}
+
+class Container {
+  private registrations = new Map<Token, Registration>();
+  private resolutionStack: Token[] = [];
+  private scopedInstances = new Map<Token, any>();
+
+  register<T>(token: Token<T>, factory: (c: Container) => T, lifecycle = Lifecycle.Singleton) {
+    this.registrations.set(token, { token, factory, lifecycle });
+    return this;
+  }
+
+  registerClass<T>(ctor: Constructor<T>, lifecycle?: Lifecycle) {
+    const lc = lifecycle ?? (Reflect.getMetadata?.(SINGLETON_KEY, ctor) ?? Lifecycle.Singleton);
+    this.registrations.set(ctor, {
+      token: ctor,
+      lifecycle: lc,
+      factory: (c) => {
+        const paramTokens: Token[] = Reflect.getMetadata?.(METADATA_KEY, ctor) ?? [];
+        const paramTypes: any[] = Reflect.getMetadata?.("design:paramtypes", ctor) ?? [];
+        const deps = paramTypes.map((type, i) => c.resolve(paramTokens[i] ?? type));
+        return new ctor(...deps);
+      },
+    });
+    return this;
+  }
+
+  resolve<T>(token: Token<T>): T {
+    if (this.resolutionStack.includes(token)) {
+      throw new Error(`Circular dependency: ${this.resolutionStack.map(String).join(" → ")} → ${String(token)}`);
+    }
+    const reg = this.registrations.get(token);
+    if (!reg) throw new Error(`No registration found for token: ${String(token)}`);
+
+    if (reg.lifecycle === Lifecycle.Singleton) {
+      if (!reg.instance) {
+        this.resolutionStack.push(token);
+        reg.instance = reg.factory(this);
+        this.resolutionStack.pop();
+      }
+      return reg.instance;
+    }
+
+    if (reg.lifecycle === Lifecycle.Scoped) {
+      if (!this.scopedInstances.has(token)) {
+        this.resolutionStack.push(token);
+        this.scopedInstances.set(token, reg.factory(this));
+        this.resolutionStack.pop();
+      }
+      return this.scopedInstances.get(token);
+    }
+
+    // Transient
+    this.resolutionStack.push(token);
+    const instance = reg.factory(this);
+    this.resolutionStack.pop();
+    return instance;
+  }
+
+  createScope(): Container {
+    const scoped = new Container();
+    scoped.registrations = this.registrations;
+    return scoped;
+  }
+
+  has(token: Token): boolean { return this.registrations.has(token); }
+}
+
+// ---- Demo ----
+const container = new Container();
+
+interface ILogger { log(msg: string): void; }
+const LOGGER = Symbol("ILogger");
+
+class ConsoleLogger implements ILogger {
+  private prefix: string;
+  constructor(prefix = "[APP]") { this.prefix = prefix; }
+  log(msg: string) { console.log(`${this.prefix} ${new Date().toISOString()} ${msg}`); }
+}
+
+class DatabaseService {
+  constructor(private logger: ILogger) {}
+  query(sql: string): any[] {
+    this.logger.log(`Query: ${sql}`);
+    return [{ id: 1 }, { id: 2 }];
+  }
+}
+
+class UserService {
+  private cache = new Map<number, any>();
+  constructor(private db: eService, private logger: ILogger) {}
+  getUser(id: number) {
+    if (this.cache.has(id)) { this.logger.log(`Cache hit for user ${id}`); return this.cache.get(id); }
+    const [user] = this.db.query(`SELECT * FROM users WHERE id = ${id}`);
+    this.cache.set(id, { ...user, id });
+    this.logger.log(`Loaded user ${id}`);
+    return user;
+  }
+}
+
+container
+  .register<ILogger>(LOGGER, () => new ConsoleLogger("[DI]"))
+  .registerClass(DatabaseService)
+  .register(DatabaseService, (c) => new DatabaseService(c.resolve<ILogger>(LOGGER)))
+  .registerClass(UserService)
+  .register(UserService, (c) => new UserService(c.resolve(DatabaseService), c.resolve<ILogger>(LOGGER)));
+
+const userService = container.resolve(UserService);
+userService.getUser(1);
+userService.getUser(1); // cache hit
+userService.getUser(2);
